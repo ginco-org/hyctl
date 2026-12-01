@@ -341,15 +341,25 @@ pub async fn device_login(client_id: &str, scope: &str) -> Result<Tokens> {
 
 // ── JWT Claim Helpers ──────────────────────────────────────────────────
 
-/// Decode the payload of a JWT and return (sub, email) without signature verification.
-pub fn decode_id_token_claims(id_token: &str) -> Option<(String, Option<String>)> {
-    let payload = id_token.split('.').nth(1)?;
+/// Decode the payload of a JWT into its claims, without signature verification.
+pub fn decode_jwt_claims(token: &str) -> Option<serde_json::Value> {
+    let payload = token.split('.').nth(1)?;
     // JWT uses URL_SAFE_NO_PAD; tolerate missing padding.
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Return the `exp` claim (unix seconds) of a JWT, if it is present.
+pub fn jwt_exp(token: &str) -> Option<i64> {
+    decode_jwt_claims(token)?.get("exp")?.as_i64()
+}
+
+/// Decode the payload of a JWT and return (sub, email) without signature verification.
+pub fn decode_id_token_claims(id_token: &str) -> Option<(String, Option<String>)> {
+    let claims = decode_jwt_claims(id_token)?;
     let sub = claims.get("sub")?.as_str()?.to_string();
     let email = claims.get("email").and_then(|v| v.as_str()).map(str::to_string);
     Some((sub, email))

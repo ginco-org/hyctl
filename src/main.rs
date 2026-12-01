@@ -405,6 +405,286 @@ async fn handle_auth(cmd: AuthCommand) -> Result<()> {
             println!("Default account set to '{account}'.");
             Ok(())
         }
+
+        AuthCommand::Status { account } => handle_auth_status(account),
+        AuthCommand::Refresh { account, all } => handle_auth_refresh(account, all).await,
+        AuthCommand::Token { account, profile, refresh, access, json, env, quiet } => {
+            handle_auth_token(account, profile, refresh, access, json, env, quiet).await
+        }
+    }
+}
+
+// ── Auth: token status / refresh / mint ─────────────────────────────────
+
+fn handle_auth_status(account: Option<String>) -> Result<()> {
+    let config = config::load_full_config();
+    let now = now_unix();
+
+    let accounts: Vec<(&String, &config::Account)> = match account.as_deref() {
+        Some(label) => vec![config
+            .accounts
+            .get_key_value(label)
+            .with_context(|| format!("account '{label}' not found"))?],
+        None => {
+            if config.accounts.is_empty() {
+                println!("No accounts. Run `{BIN_NAME} auth add` to add one.");
+                return Ok(());
+            }
+            let mut all: Vec<_> = config.accounts.iter().collect();
+            all.sort_by_key(|(label, _)| label.as_str());
+            all
+        }
+    };
+
+    for (i, (label, acct)) in accounts.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+
+        let kind = if acct.client_id == "hytale-server" {
+            "server"
+        } else {
+            "launcher"
+        };
+        let default_mark = if config.default_account.as_deref() == Some(label.as_str()) {
+            " (default)"
+        } else {
+            ""
+        };
+        println!("{label} ({kind}){default_mark}");
+
+        if acct.tokens.access_token.is_empty() {
+            println!("  access token:  missing — re-run `{BIN_NAME} auth add`");
+        } else {
+            match token_expiry(acct) {
+                Some(exp) => println!("  access token:  {}", describe_expiry(exp, now)),
+                None => println!("  access token:  present (expiry unknown)"),
+            }
+        }
+
+        match acct.tokens.refresh_token.as_deref() {
+            Some(rt) => match auth::jwt_exp(rt) {
+                Some(exp) if exp > now => {
+                    println!("  refresh token: present (expires in {})", fmt_duration(exp - now))
+                }
+                Some(exp) => println!(
+                    "  refresh token: EXPIRED {} ago — re-run `{BIN_NAME} auth add`",
+                    fmt_duration(now - exp)
+                ),
+                None => println!("  refresh token: present"),
+            },
+            None => println!(
+                "  refresh token: none — cannot refresh, re-run `{BIN_NAME} auth add`"
+            ),
+        }
+
+        if let Some(scope) = &acct.tokens.scope {
+            println!("  scope:         {scope}");
+        }
+
+        for p in &acct.profiles {
+            let mark = if acct.default_profile.as_deref() == Some(&p.uuid) {
+                " (default)"
+            } else {
+                ""
+            };
+            println!("  profile:       {} ({}){mark}", p.username, p.uuid);
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_auth_refresh(account: Option<String>, all: bool) -> Result<()> {
+    let mut config = config::load_full_config();
+
+    let labels: Vec<String> = if all {
+        if config.accounts.is_empty() {
+            println!("No accounts to refresh.");
+            return Ok(());
+        }
+        let mut labels: Vec<_> = config.accounts.keys().cloned().collect();
+        labels.sort();
+        labels
+    } else {
+        vec![match account {
+            Some(label) => {
+                if !config.accounts.contains_key(&label) {
+                    anyhow::bail!("account '{label}' not found");
+                }
+                label
+            }
+            None => config.resolve_account(None)?.label.clone(),
+        }]
+    };
+
+    let now = now_unix();
+    let mut failures = 0usize;
+
+    for label in &labels {
+        match refresh_account(&mut config, label).await {
+            Ok(()) => match config.accounts.get(label).and_then(token_expiry) {
+                Some(exp) => println!(
+                    "{label}: refreshed (access token {})",
+                    describe_expiry(exp, now)
+                ),
+                None => println!("{label}: refreshed"),
+            },
+            Err(e) => {
+                failures += 1;
+                eprintln!("{label}: refresh failed: {e:#}");
+            }
+        }
+    }
+
+    config::save_full_config(&config)?;
+
+    if failures > 0 {
+        anyhow::bail!("failed to refresh {failures} account(s)");
+    }
+    Ok(())
+}
+
+async fn handle_auth_token(
+    account: Option<String>,
+    profile: Option<String>,
+    force_refresh: bool,
+    access: bool,
+    json: bool,
+    env: bool,
+    quiet: bool,
+) -> Result<()> {
+    let config = config::load_full_config();
+    let (label, prof) =
+        resolve_auth_target(&config, account.as_deref(), profile.as_deref(), !access)?;
+    let prof = prof.cloned();
+
+    let access_token = ensure_access_token(&label, force_refresh).await?;
+
+    // Reload so the printed expiry reflects a refresh we may have just done.
+    let config = config::load_full_config();
+    let acct = config
+        .accounts
+        .get(&label)
+        .with_context(|| format!("account '{label}' not found"))?;
+    let access_exp = token_expiry(acct);
+
+    if access {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "account": label,
+                    "clientId": acct.client_id,
+                    "accessToken": access_token,
+                    "expiresAt": access_exp,
+                }))?
+            );
+        } else if env {
+            println!("HYTALE_ACCOUNT={}", shell_quote(&label));
+            println!("HYTALE_ACCESS_TOKEN={}", shell_quote(&access_token));
+            if let Some(exp) = access_exp {
+                println!("HYTALE_ACCESS_TOKEN_EXPIRES_AT={exp}");
+            }
+        } else if quiet {
+            println!("{access_token}");
+        } else {
+            println!("Account:  {label} ({})", acct.client_id);
+            if let Some(exp) = access_exp {
+                println!("  access token: {}", describe_expiry(exp, now_unix()));
+            }
+            println!("\nAccess token:\n  {access_token}");
+        }
+        return Ok(());
+    }
+
+    let prof = prof.context("a profile is required to mint a game session")?;
+    let session_tokens = session::create_session(&access_token, &prof.uuid).await?;
+
+    if json {
+        let mut obj = serde_json::json!({
+            "account": label,
+            "clientId": acct.client_id,
+            "profileUuid": prof.uuid,
+            "profileName": prof.username,
+            "accessTokenExpiresAt": access_exp,
+            "sessionToken": session_tokens.session_token,
+            "identityToken": session_tokens.identity_token,
+            "sessionExpiresAt": session_tokens.expires_at,
+        });
+        if let Some(exp) = access_exp {
+            obj["accessTokenExpiresIn"] = serde_json::json!(fmt_duration(exp - now_unix()));
+        }
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else if env {
+        println!("HYTALE_ACCOUNT={}", shell_quote(&label));
+        println!("HYTALE_PROFILE_UUID={}", shell_quote(&prof.uuid));
+        println!("HYTALE_PROFILE_NAME={}", shell_quote(&prof.username));
+        println!("HYTALE_SESSION_TOKEN={}", shell_quote(&session_tokens.session_token));
+        println!(
+            "HYTALE_IDENTITY_TOKEN={}",
+            shell_quote(&session_tokens.identity_token)
+        );
+        if let Some(exp) = &session_tokens.expires_at {
+            println!("HYTALE_SESSION_EXPIRES_AT={}", shell_quote(exp));
+        }
+    } else if quiet {
+        println!("{}", session_tokens.session_token);
+    } else {
+        println!("Account:  {label} ({})", acct.client_id);
+        println!("Profile:  {} ({})", prof.username, prof.uuid);
+        if let Some(exp) = access_exp {
+            println!("Access:   {}", describe_expiry(exp, now_unix()));
+        }
+        println!("\nSession token:\n  {}", session_tokens.session_token);
+        println!("\nIdentity token:\n  {}", session_tokens.identity_token);
+        if let Some(exp) = &session_tokens.expires_at {
+            println!("\nSession expires: {exp}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolve the account (and optionally profile) targeted by a token command.
+fn resolve_auth_target<'a>(
+    config: &'a config::Config,
+    account: Option<&str>,
+    profile: Option<&str>,
+    require_profile: bool,
+) -> Result<(String, Option<&'a config::Profile>)> {
+    // A profile name without an account may live in any account.
+    if account.is_none()
+        && let Some(name) = profile
+    {
+        let (acct, prof) = config
+            .find_account_for_profile(name)
+            .with_context(|| format!("profile '{name}' not found in any account"))?;
+        return Ok((acct.label.clone(), Some(prof)));
+    }
+
+    let (label, acct) = match account {
+        Some(label) => (
+            label.to_string(),
+            config
+                .accounts
+                .get(label)
+                .with_context(|| format!("account '{label}' not found"))?,
+        ),
+        None => {
+            let acct = config.resolve_account(None)?;
+            (acct.label.clone(), acct)
+        }
+    };
+
+    if let Some(name) = profile {
+        return Ok((label, Some(config.resolve_profile(acct, Some(name))?)));
+    }
+
+    if require_profile {
+        Ok((label, Some(config.resolve_profile(acct, None)?)))
+    } else {
+        Ok((label, config.resolve_profile(acct, None).ok()))
     }
 }
 
@@ -608,44 +888,184 @@ async fn resolve_build(
 }
 
 async fn ensure_valid_token(account_label: &str) -> Result<String> {
+    ensure_access_token(account_label, false).await
+}
+
+/// Return a valid access token for an account, refreshing it when it is within
+/// 60 seconds of expiry or when `force` is set.
+async fn ensure_access_token(account_label: &str, force: bool) -> Result<String> {
     let mut config = config::load_full_config();
 
-    let (access_token, needs_refresh) = {
+    let needs_refresh = {
         let acct = config
             .accounts
-            .get_mut(account_label)
+            .get(account_label)
             .with_context(|| format!("account '{account_label}' not found"))?;
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        let needs_refresh = acct
-            .tokens
-            .expires_at
-            .map(|exp| exp - now < 60)
-            .unwrap_or(false);
-
-        if needs_refresh {
-            let rt = acct
-                .tokens
-                .refresh_token
-                .clone()
-                .context("token expired and no refresh token available")?;
-            let client_id = acct.client_id.clone();
-            println!("Access token expiring, refreshing...");
-            let new_tokens = auth::refresh_token(&client_id, &rt).await?;
-            acct.tokens = new_tokens;
-            (acct.tokens.access_token.clone(), true)
-        } else {
-            (acct.tokens.access_token.clone(), false)
-        }
+        force
+            || token_expiry(acct)
+                .map(|exp| exp - now_unix() < 60)
+                .unwrap_or(false)
     };
 
     if needs_refresh {
+        eprintln!("Access token refreshing...");
+        refresh_account(&mut config, account_label).await?;
         config::save_full_config(&config)?;
     }
 
-    Ok(access_token)
+    let acct = config
+        .accounts
+        .get(account_label)
+        .with_context(|| format!("account '{account_label}' not found"))?;
+    Ok(acct.tokens.access_token.clone())
+}
+
+/// Exchange the stored refresh token for a fresh access token.
+async fn refresh_account(config: &mut config::Config, label: &str) -> Result<()> {
+    let (client_id, refresh_token) = {
+        let acct = config
+            .accounts
+            .get(label)
+            .with_context(|| format!("account '{label}' not found"))?;
+        let rt = acct.tokens.refresh_token.clone().context(
+            "no refresh token stored; re-run `hyctl auth add` to authenticate again",
+        )?;
+        (acct.client_id.clone(), rt)
+    };
+
+    let new_tokens = auth::refresh_token(&client_id, &refresh_token).await?;
+    config
+        .accounts
+        .get_mut(label)
+        .expect("account exists")
+        .tokens = new_tokens;
+    Ok(())
+}
+
+/// Access-token expiry: the stored value, or the JWT `exp` claim as a fallback.
+fn token_expiry(acct: &config::Account) -> Option<i64> {
+    acct.tokens
+        .expires_at
+        .or_else(|| auth::jwt_exp(&acct.tokens.access_token))
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Human-readable “expires in …” or “EXPIRED … ago”.
+fn describe_expiry(exp: i64, now: i64) -> String {
+    if exp <= now {
+        format!(
+            "EXPIRED {} ago ({})",
+            fmt_duration(now - exp),
+            fmt_unix_utc(exp)
+        )
+    } else {
+        format!(
+            "expires in {} ({})",
+            fmt_duration(exp - now),
+            fmt_unix_utc(exp)
+        )
+    }
+}
+
+fn fmt_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 48 {
+        return if rem_mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {rem_mins}m")
+        };
+    }
+
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d {rem_hours}h")
+    }
+}
+
+/// Format a unix timestamp as UTC without pulling in a date/time dependency.
+fn fmt_unix_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let time = secs.rem_euclid(86_400);
+    let (hour, min, sec) = (time / 3_600, (time % 3_600) / 60, time % 60);
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+/// Quote a value for POSIX shells (`KEY='value'`).
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_are_human_readable() {
+        assert_eq!(fmt_duration(0), "0s");
+        assert_eq!(fmt_duration(45), "45s");
+        assert_eq!(fmt_duration(60), "1m");
+        assert_eq!(fmt_duration(3_599), "59m");
+        assert_eq!(fmt_duration(3_600), "1h");
+        assert_eq!(fmt_duration(5_400), "1h 30m");
+        assert_eq!(fmt_duration(172_800), "2d");
+        assert_eq!(fmt_duration(180_000), "2d 2h");
+        assert_eq!(fmt_duration(-5), "0s");
+    }
+
+    #[test]
+    fn unix_timestamps_format_as_utc() {
+        assert_eq!(fmt_unix_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(fmt_unix_utc(1_796_117_971), "2026-12-01 09:39:31 UTC");
+        // Leap day.
+        assert_eq!(fmt_unix_utc(1_709_164_800), "2024-02-29 00:00:00 UTC");
+    }
+
+    #[test]
+    fn expiry_description_covers_both_sides() {
+        let now = 1_000_000;
+        assert_eq!(describe_expiry(1_003_600, now), "expires in 1h (1970-01-12 14:46:40 UTC)");
+        assert_eq!(describe_expiry(996_400, now), "EXPIRED 1h ago (1970-01-12 12:46:40 UTC)");
+    }
+
+    #[test]
+    fn shell_quoting_escapes_single_quotes() {
+        assert_eq!(shell_quote("abc"), "'abc'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
 }

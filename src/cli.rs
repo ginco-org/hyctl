@@ -105,6 +105,53 @@ pub enum AuthCommand {
         /// Account label to set as default
         account: String,
     },
+
+    /// Show token expiry for saved accounts
+    Status {
+        /// Account label (default: all accounts)
+        account: Option<String>,
+    },
+
+    /// Refresh the stored access token now
+    Refresh {
+        /// Account label (default: default account)
+        account: Option<String>,
+
+        /// Refresh every saved account
+        #[arg(long, conflicts_with = "account")]
+        all: bool,
+    },
+
+    /// Mint a game session token for use outside hyctl
+    Token {
+        /// Account label (default: default account)
+        #[arg(long, value_name = "label")]
+        account: Option<String>,
+
+        /// Profile name or UUID (default: account's default profile)
+        #[arg(short, long, value_name = "name")]
+        profile: Option<String>,
+
+        /// Refresh the access token first, even if it has not expired
+        #[arg(long)]
+        refresh: bool,
+
+        /// Print the OAuth access token instead of minting a game session
+        #[arg(long)]
+        access: bool,
+
+        /// Print JSON (machine-readable)
+        #[arg(long, conflicts_with = "env")]
+        json: bool,
+
+        /// Print shell `KEY=value` assignments (use with eval)
+        #[arg(long)]
+        env: bool,
+
+        /// Print only the primary token
+        #[arg(short, long, conflicts_with_all = ["json", "env"])]
+        quiet: bool,
+    },
 }
 
 #[derive(Subcommand)]

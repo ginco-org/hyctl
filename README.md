@@ -19,6 +19,23 @@ CLI for installing and launching the Hytale game client, with multi-account, pro
 | `add`        | Add an account (opens browser for OAuth login) |
 | `remove`     | Remove a saved account |
 | `default`    | Set the default account |
+| `status`     | Show access/refresh token expiry per account |
+| `refresh`    | Refresh the stored access token now |
+| `token`      | Mint a game session (or access token) for external use |
+
+`auth token` prints a session token pair for the client/server, or the raw
+OAuth access token with `--access`. It refreshes an expiring access token
+automatically (use `--refresh` to force it) and supports machine-readable
+output:
+
+```sh
+hyctl auth token                        # human-readable session tokens
+hyctl auth token -p alice --json        # JSON for tooling
+hyctl auth token --access -q            # just the access token
+eval "$(hyctl auth token --env)"        # HYTALE_SESSION_TOKEN, HYTALE_IDENTITY_TOKEN, ...
+hyctl auth status                       # how close each token is to expiry
+hyctl auth refresh --all                # force-refresh every account
+```
 
 ### asset subcommands
 
