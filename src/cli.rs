@@ -163,6 +163,10 @@ pub enum AssetCommand {
     Install {
         /// Version to install, or channel name for latest (release, pre-release)
         version: Option<String>,
+
+        /// Reinstall even if the version is already installed
+        #[arg(long)]
+        force: bool,
     },
 
     /// Remove an installed version

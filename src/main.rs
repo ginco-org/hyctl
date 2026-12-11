@@ -716,13 +716,25 @@ async fn handle_asset(cmd: AssetCommand) -> Result<()> {
             Ok(())
         }
 
-        AssetCommand::Install { version } => {
+        AssetCommand::Install { version, force } => {
             let config = config::load_full_config();
             let acct = config.resolve_account(None)?;
             let access_token = ensure_valid_token(&acct.label).await?;
 
             let spec = version.as_deref().unwrap_or("release");
             let (channel, build, build_num) = resolve_build(&access_token, spec).await?;
+
+            if !force {
+                if let Some(v) = config.versions.iter().find(|v| {
+                    v.build == build && v.install_path.join("Client").join("HytaleClient").exists()
+                }) {
+                    println!(
+                        "{build} already installed at {}. Use --force to reinstall.",
+                        v.install_path.display()
+                    );
+                    return Ok(());
+                }
+            }
 
             let install_dir =
                 config::data_dir().join("versions").join(&channel).join(&build);
