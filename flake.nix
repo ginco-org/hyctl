@@ -52,8 +52,8 @@
         };
 
         # Libraries the bundled SDL3 dlopen()s at runtime.
-        # On non-NixOS these come from standard system paths; on NixOS we
-        # provide them via buildFHSEnv so the game can find them.
+        # On non-NixOS these come from standard system paths; on NixOS the
+        # wrapper below puts them on LD_LIBRARY_PATH so the game can find them.
         gameLibs = pkgs: with pkgs; [
           # Wayland
           wayland
@@ -90,7 +90,7 @@
         };
       in
       {
-        packages = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        packages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           default = hyctl;
           unwrapped = hyctl-unwrapped;
         };
